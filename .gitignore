@@ -1,0 +1,31 @@
+# Build artifacts
+build/
+*.bin
+*.elf
+*.map
+
+# IDE files
+.vscode/
+*.code-workspace
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+*~
+
+# ESP-IDF specific
+sdkconfig.old
+dependencies.lock
+managed_components/
+
+# Python cache (if using)
+__pycache__/
+*.pyc
+*.pyo
+
+# Logs
+*.log
