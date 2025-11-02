@@ -7,32 +7,40 @@
 #include "lvgl.h"
 #include <math.h>
 #include <stdlib.h>
+#include <stdbool.h>  // Added for bool type
 
-#define BASE_CUBE_SIZE 15
-#define MIN_CUBE_SIZE 5
+#define BLOCK_SIZE 6
 #define CENTER_X 50
 #define CENTER_Y 20
-#define FRAME_COUNT 32
-#define ANIMATION_DURATION 2000  // 2 seconds (twice as slow)
-#define PERSPECTIVE_DISTANCE 300  // 20x cube volume for perspective
+#define ROTATION_FRAMES 64          // Number of rotation frames
+#define ROTATION_DURATION 2000      // 2 seconds for full rotation
+#define PERSPECTIVE_DISTANCE 300    // Distance for perspective calculation
+#define SHAPE_CHANGE_THRESHOLD 20   // Change shape when largest dimension < 20 pixels
 
-// Cube vertices in 3D space
-static const float cube_vertices[8][3] = {
-    {-1, -1, -1}, {1, -1, -1}, {1, 1, -1}, {-1, 1, -1},  // back face
-    {-1, -1, 1},  {1, -1, 1},  {1, 1, 1},  {-1, 1, 1}    // front face
-};
+// Essential Tetris shapes defined as block coordinates (relative to center)
+// I-piece (line)
+static const int shape_I[4][2] = {{-1, 0}, {0, 0}, {1, 0}, {2, 0}};
 
-// Cube edges (vertex index pairs)
-static const int cube_edges[12][2] = {
-    {0, 1}, {1, 2}, {2, 3}, {3, 0},  // back face
-    {4, 5}, {5, 6}, {6, 7}, {7, 4},  // front face
-    {0, 4}, {1, 5}, {2, 6}, {3, 7}   // connecting edges
-};
+// O-piece (square)
+static const int shape_O[4][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+
+// T-piece
+static const int shape_T[4][2] = {{-1, 0}, {0, 0}, {1, 0}, {0, 1}};
+
+// L-piece
+static const int shape_L[4][2] = {{-1, 0}, {0, 0}, {1, 0}, {1, 1}};
+
+// S-piece (skew)
+static const int shape_S[4][2] = {{0, 0}, {1, 0}, {-1, 1}, {0, 1}};
+
+// Array of shape pointers for easy cycling
+static const int (*tetris_shapes[5])[2] = {shape_I, shape_O, shape_T, shape_L, shape_S};
 
 static lv_obj_t *canvas;
 static lv_color_t *canvas_buf;
 static lv_timer_t *animation_timer;
-static int current_frame = 0;
+static int current_shape = 0;
+static int rotation_frame = 0;
 
 // Animation state variables
 static float z_position = 0.0f;
@@ -40,6 +48,15 @@ static float x_offset = 0.0f;
 static float z_direction = 1.0f;
 static float x_direction = 1.0f;
 static int direction_change_counter = 0;
+
+// Colors for different shapes
+static const lv_color_t shape_colors[5] = {
+    LV_COLOR_MAKE(0, 255, 255),    // Cyan for I-piece
+    LV_COLOR_MAKE(255, 255, 0),    // Yellow for O-piece  
+    LV_COLOR_MAKE(128, 0, 128),    // Purple for T-piece
+    LV_COLOR_MAKE(255, 165, 0),    // Orange for L-piece
+    LV_COLOR_MAKE(0, 255, 0)       // Green for S-piece
+};
 
 // Simple pseudo-random number generator for movement
 static int simple_rand(void)
@@ -49,37 +66,39 @@ static int simple_rand(void)
     return seed;
 }
 
-// Project 3D point to 2D screen coordinates with perspective
-static void project_point(float x, float y, float z, int *screen_x, int *screen_y)
+// Rotate a 2D point around origin
+static void rotate_point_2d(int *x, int *y, float angle)
 {
-    // Perspective projection
-    float perspective_z = z + z_position + PERSPECTIVE_DISTANCE;
-    if (perspective_z <= 0.1f) perspective_z = 0.1f;  // Prevent division by zero
+    float cos_a = cosf(angle);
+    float sin_a = sinf(angle);
     
-    float scale = PERSPECTIVE_DISTANCE / perspective_z;
+    float new_x = (*x) * cos_a - (*y) * sin_a;  // Added parentheses for clarity
+    float new_y = (*x) * sin_a + (*y) * cos_a;
     
-    *screen_x = CENTER_X + x_offset + (int)(x * BASE_CUBE_SIZE * scale);
-    *screen_y = CENTER_Y + (int)(y * BASE_CUBE_SIZE * scale);
+    *x = (int)(new_x + 0.5f);  // Round to nearest integer
+    *y = (int)(new_y + 0.5f);
 }
 
-// Rotate point around Y and X axes
-static void rotate_point(float *x, float *y, float *z, float angle_y, float angle_x)
+// Calculate the current scale factor based on perspective
+static float calculate_scale_factor(void)
 {
-    float cos_y = cosf(angle_y);
-    float sin_y = sinf(angle_y);
-    float cos_x = cosf(angle_x);
-    float sin_x = sinf(angle_x);
+    float perspective_z = z_position + PERSPECTIVE_DISTANCE;
+    if (perspective_z <= 0.1f) perspective_z = 0.1f;  // Prevent division by zero
     
-    // Rotate around Y axis
-    float temp_x = *x * cos_y - *z * sin_y;
-    float temp_z = *x * sin_y + *z * cos_y;
-    *x = temp_x;
-    *z = temp_z;
+    return PERSPECTIVE_DISTANCE / perspective_z;
+}
+
+// Check if shape should change based on size
+static bool should_change_shape(void)
+{
+    float scale = calculate_scale_factor();
+    float scaled_block_size = BLOCK_SIZE * scale;
     
-    // Rotate around X axis
-    float temp_y = *y * cos_x - *z * sin_x;
-    *z = *y * sin_x + *z * cos_x;
-    *y = temp_y;
+    // For tetris pieces, largest dimension is typically 3-4 blocks
+    // I-piece is 4 blocks long, others are typically 3 blocks max
+    float largest_dimension = 4.0f * scaled_block_size;
+    
+    return largest_dimension < SHAPE_CHANGE_THRESHOLD;
 }
 
 static void update_animation_state(void)
@@ -106,7 +125,7 @@ static void update_animation_state(void)
     
     x_offset += x_direction * 0.8f;
     
-    // Keep cube in frame bounds
+    // Keep shape in frame bounds
     if (x_offset > 25.0f) {
         x_offset = 25.0f;
         x_direction = -1.0f;
@@ -114,65 +133,74 @@ static void update_animation_state(void)
         x_offset = -25.0f;
         x_direction = 1.0f;
     }
+    
+    // Check if we should change shape
+    if (should_change_shape()) {
+        current_shape = (current_shape + 1) % 5;
+        // Reset rotation for smooth transition
+        rotation_frame = 0;
+    }
 }
 
-static void draw_cube_frame(void)
+static void draw_tetris_shape(void)
 {
-    // Clear canvas (inverted - white background)
-    lv_canvas_fill_bg(canvas, lv_color_white(), LV_OPA_COVER);
+    // Clear canvas
+    lv_canvas_fill_bg(canvas, lv_color_black(), LV_OPA_COVER);
     
     // Update animation state
     update_animation_state();
     
-    // Calculate rotation angles for current frame
-    float angle = (float)current_frame * 2.0f * M_PI / FRAME_COUNT;
-    float angle_y = angle;
-    float angle_x = angle * 0.75f;  // 3/4 perspective
+    // Calculate rotation angle
+    float angle = (float)rotation_frame * 2.0f * M_PI / ROTATION_FRAMES;
     
-    // Transform vertices
-    float transformed_vertices[8][3];
-    for (int i = 0; i < 8; i++) {
-        transformed_vertices[i][0] = cube_vertices[i][0];
-        transformed_vertices[i][1] = cube_vertices[i][1];
-        transformed_vertices[i][2] = cube_vertices[i][2];
-        
-        rotate_point(&transformed_vertices[i][0], 
-                    &transformed_vertices[i][1], 
-                    &transformed_vertices[i][2], 
-                    angle_y, angle_x);
-    }
+    // Get current shape and scale
+    const int (*current_shape_blocks)[2] = tetris_shapes[current_shape];
+    lv_color_t current_color = shape_colors[current_shape];
+    float scale = calculate_scale_factor();
     
-    // Draw all 12 edges (inverted - black lines on white background)
-    lv_draw_line_dsc_t line_dsc;
-    lv_draw_line_dsc_init(&line_dsc);
-    line_dsc.color = lv_color_black();
-    line_dsc.width = 1;
-    
-    for (int i = 0; i < 12; i++) {
-        int v1 = cube_edges[i][0];
-        int v2 = cube_edges[i][1];
+    // Draw each block of the current shape
+    for (int i = 0; i < 4; i++) {
+        int block_x = current_shape_blocks[i][0];
+        int block_y = current_shape_blocks[i][1];
         
-        int x1, y1, x2, y2;
-        project_point(transformed_vertices[v1][0], 
-                     transformed_vertices[v1][1], 
-                     transformed_vertices[v1][2], &x1, &y1);
-        project_point(transformed_vertices[v2][0], 
-                     transformed_vertices[v2][1], 
-                     transformed_vertices[v2][2], &x2, &y2);
+        // Rotate the block position
+        rotate_point_2d(&block_x, &block_y, angle);
         
-        // Only draw if points are within reasonable bounds
-        if (x1 >= -10 && x1 <= 110 && y1 >= -10 && y1 <= 50 &&
-            x2 >= -10 && x2 <= 110 && y2 >= -10 && y2 <= 50) {
-            lv_point_t points[2] = {{x1, y1}, {x2, y2}};
-            lv_canvas_draw_line(canvas, points, 2, &line_dsc);
+        // Apply perspective scaling and convert to screen coordinates
+        int scaled_block_size = (int)(BLOCK_SIZE * scale);
+        int screen_x = (int)(CENTER_X + x_offset + block_x * scaled_block_size);
+        int screen_y = CENTER_Y + block_y * scaled_block_size;
+        
+        // Only draw if within canvas bounds and visible size
+        if (screen_x + scaled_block_size/2 >= 0 && screen_x - scaled_block_size/2 < 100 && 
+            screen_y + scaled_block_size/2 >= 0 && screen_y - scaled_block_size/2 < 40 &&
+            scaled_block_size > 0) {
+            
+            // Draw filled rectangle for the block using correct function signature
+            lv_draw_rect_dsc_t rect_dsc;
+            lv_draw_rect_dsc_init(&rect_dsc);
+            rect_dsc.bg_color = current_color;
+            rect_dsc.bg_opa = LV_OPA_COVER;
+            rect_dsc.border_color = lv_color_white();
+            rect_dsc.border_width = 1;
+            rect_dsc.border_opa = LV_OPA_COVER;
+            
+            // Use the correct function signature: x, y, width, height, dsc
+            lv_canvas_draw_rect(canvas, 
+                               screen_x - scaled_block_size/2,     // x
+                               screen_y - scaled_block_size/2,     // y
+                               scaled_block_size,                  // width
+                               scaled_block_size,                  // height
+                               &rect_dsc);                         // descriptor
         }
     }
 }
 
 static void animation_timer_cb(lv_timer_t *timer)
 {
-    draw_cube_frame();
-    current_frame = (current_frame + 1) % FRAME_COUNT;
+    (void)timer;  // Suppress unused parameter warning
+    draw_tetris_shape();
+    rotation_frame = (rotation_frame + 1) % ROTATION_FRAMES;
 }
 
 void example_lvgl_demo_ui(lv_disp_t *disp)
@@ -189,9 +217,9 @@ void example_lvgl_demo_ui(lv_disp_t *disp)
     // Position canvas
     lv_obj_align(canvas, LV_ALIGN_CENTER, 0, 0);
     
-    // Start animation timer (32 frames over 2000ms = ~62.5ms per frame)
-    animation_timer = lv_timer_create(animation_timer_cb, ANIMATION_DURATION / FRAME_COUNT, NULL);
+    // Start rotation animation timer (64 frames over 2000ms = ~31.25ms per frame)
+    animation_timer = lv_timer_create(animation_timer_cb, ROTATION_DURATION / ROTATION_FRAMES, NULL);
     
     // Draw initial frame
-    draw_cube_frame();
+    draw_tetris_shape();
 }
